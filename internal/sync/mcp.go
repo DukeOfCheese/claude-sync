@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strings"
 )
 
 // MCPServers maps server names to their raw JSON configuration.
@@ -116,29 +115,27 @@ func WriteMCPServers(path string, servers MCPServers) error {
 	return nil
 }
 
-// NormalizeMCPPaths replaces machine-specific absolute paths with portable
-// variable references (e.g., /Users/alice -> ${HOME}) in the raw JSON bytes.
-func NormalizeMCPPaths(data []byte, homeDir string) []byte {
-	if homeDir == "" {
-		return data
-	}
-	// Ensure no trailing slash for consistent replacement
-	homeDir = strings.TrimRight(homeDir, "/")
-	return bytes.ReplaceAll(data, []byte(homeDir), []byte("${HOME}"))
+// NormalizeMCPServers rewrites machine-specific absolute paths in the server
+// configs to portable tokens (e.g. /Users/alice -> ${HOME}).
+//
+// This delegates to PathMapper rather than doing its own string replacement.
+// The previous implementation was an unbounded bytes.ReplaceAll, which had no
+// word boundary (/Users/merv matched inside /Users/mervynlally), never matched
+// the doubled backslashes a Windows path carries inside JSON, and ignored
+// path_map entirely. The wire format is unchanged — PathMapper emits the same
+// ${HOME} token — so existing buckets keep working.
+func NormalizeMCPServers(servers MCPServers, mapper *PathMapper) (MCPServers, error) {
+	return mapMCPServers(servers, mapper.NormalizeContent)
 }
 
-// ResolveMCPPaths replaces portable variable references with the local
-// machine's paths (e.g., ${HOME} -> /Users/bob) in the raw JSON bytes.
-func ResolveMCPPaths(data []byte, homeDir string) []byte {
-	if homeDir == "" {
-		return data
-	}
-	homeDir = strings.TrimRight(homeDir, "/")
-	return bytes.ReplaceAll(data, []byte("${HOME}"), []byte(homeDir))
+// ResolveMCPServers resolves portable tokens back to this device's paths.
+func ResolveMCPServers(servers MCPServers, mapper *PathMapper) (MCPServers, error) {
+	return mapMCPServers(servers, mapper.ResolveContent)
 }
 
-// NormalizeMCPServers normalizes all path references in the server configs.
-func NormalizeMCPServers(servers MCPServers, homeDir string) (MCPServers, error) {
+// mapMCPServers applies a byte-level content transform to the serialized
+// server configs and reparses the result.
+func mapMCPServers(servers MCPServers, transform func([]byte) []byte) (MCPServers, error) {
 	if servers == nil {
 		return nil, nil
 	}
@@ -146,26 +143,8 @@ func NormalizeMCPServers(servers MCPServers, homeDir string) (MCPServers, error)
 	if err != nil {
 		return nil, err
 	}
-	normalized := NormalizeMCPPaths(data, homeDir)
 	var result MCPServers
-	if err := json.Unmarshal(normalized, &result); err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-// ResolveMCPServers resolves all variable references in the server configs.
-func ResolveMCPServers(servers MCPServers, homeDir string) (MCPServers, error) {
-	if servers == nil {
-		return nil, nil
-	}
-	data, err := json.Marshal(servers)
-	if err != nil {
-		return nil, err
-	}
-	resolved := ResolveMCPPaths(data, homeDir)
-	var result MCPServers
-	if err := json.Unmarshal(resolved, &result); err != nil {
+	if err := json.Unmarshal(transform(data), &result); err != nil {
 		return nil, err
 	}
 	return result, nil

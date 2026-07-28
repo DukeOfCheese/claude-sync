@@ -33,14 +33,57 @@ type PathMapper struct {
 }
 
 type pathMapping struct {
-	name      string // token name, e.g. "HOME", "WORK"
-	localPath string // absolute local path, no trailing slash
-	encLocal  string // localPath in Claude Code's directory encoding
-	normRe    *regexp.Regexp
-	normRepl  []byte // replacement template: token ($-escaped) + boundary group
+	name       string // token name, e.g. "HOME", "WORK"
+	localPath  string // absolute local path, no trailing separator
+	slashLocal string // localPath with forward slashes, written back on resolve
+	encLocal   string // localPath in Claude Code's directory encoding
+	normRe     *regexp.Regexp
 }
 
 var pathTokenNameRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+
+// windowsDriveRe matches a path that starts with a drive letter, e.g. C:\Users.
+var windowsDriveRe = regexp.MustCompile(`^[A-Za-z]:`)
+
+// sepClass matches one path separator in any flavour the same path can wear:
+// "/" on Unix, "\" on Windows, and "\\" for a Windows path that has been
+// escaped into a JSON string.
+const sepClass = `[/\\]{1,2}`
+
+// segClass matches one path segment: anything that is not a separator, quote,
+// whitespace, or shell metacharacter. Excluding separators keeps the segment
+// from swallowing the "\\" that delimits the next one.
+const segClass = `[^\s"'<>|*?/\\]+`
+
+// contentPathRe builds the regex used to find localPath inside file content.
+// It matches the path written with any separator flavour, captures the path
+// tail that follows it, and captures a trailing boundary character so
+// "/Users/merv" can never match inside "/Users/mervynlally".
+//
+// Submatch layout: 1 = path tail, 2 = boundary.
+func contentPathRe(localPath string) *regexp.Regexp {
+	segments := regexp.MustCompile(`[/\\]`).Split(localPath, -1)
+	quoted := make([]string, len(segments))
+	for i, seg := range segments {
+		quoted[i] = regexp.QuoteMeta(seg)
+	}
+	prefix := strings.Join(quoted, sepClass)
+
+	pattern := prefix + `((?:` + sepClass + segClass + `)*)([^A-Za-z0-9_.-]|$)`
+	if windowsDriveRe.MatchString(localPath) {
+		// NTFS is case-insensitive, so the same path shows up as both
+		// C:\Users\bob and c:\users\bob in real transcripts.
+		pattern = `(?i)` + pattern
+	}
+	return regexp.MustCompile(pattern)
+}
+
+// toSlashBytes rewrites both escaped and bare backslashes to forward slashes.
+// The doubled form has to go first or each half would become its own slash.
+func toSlashBytes(b []byte) []byte {
+	b = bytes.ReplaceAll(b, []byte(`\\`), []byte("/"))
+	return bytes.ReplaceAll(b, []byte(`\`), []byte("/"))
+}
 
 // NewPathMapper builds a mapper for this device. userMap maps local absolute
 // paths (already ~-expanded) to token names shared across devices.
@@ -48,24 +91,23 @@ func NewPathMapper(homeDir string, userMap map[string]string) (*PathMapper, erro
 	m := &PathMapper{}
 
 	add := func(name, localPath string) error {
-		localPath = strings.TrimRight(localPath, "/")
+		// Trim either separator: a Windows home arrives as C:\Users\bob.
+		localPath = strings.TrimRight(localPath, `/\`)
 		if localPath == "" {
 			return nil
 		}
 		if !pathTokenNameRe.MatchString(name) {
 			return fmt.Errorf("invalid path_map token %q: use uppercase letters, digits, underscores (e.g. WORK)", name)
 		}
-		// Boundary-aware: only replace the path when it is not followed by a
-		// name character, so /Users/merv never matches inside /Users/mervynlally.
-		re := regexp.MustCompile(regexp.QuoteMeta(localPath) + `([^A-Za-z0-9_.-]|$)`)
 		m.mappings = append(m.mappings, pathMapping{
 			name:      name,
 			localPath: localPath,
-			encLocal:  EncodeClaudePath(localPath),
-			normRe:    re,
-			// "$$" = literal "$" in a regexp replacement template; without it
-			// "${HOME}" would itself be read as a group reference
-			normRepl: []byte("$${" + name + "}${1}"),
+			// Not filepath.ToSlash: that is a no-op unless the process itself
+			// is running on Windows, and a mapping for a Windows path can be
+			// built anywhere (path_map, tests). Convert unconditionally.
+			slashLocal: strings.ReplaceAll(localPath, `\`, "/"),
+			encLocal:   EncodeClaudePath(localPath),
+			normRe:     contentPathRe(localPath),
 		})
 		return nil
 	}
@@ -171,44 +213,119 @@ func (m *PathMapper) ResolveRelPath(relPath string) (string, bool) {
 
 // NormalizeContent replaces this device's mapped path prefixes with portable
 // tokens in file content. Replacement is boundary-aware so one user's home
-// path never matches inside a longer username.
+// path never matches inside a longer username, and the path tail that follows
+// the prefix is forward-slashed so a Windows path and a Unix path normalize to
+// byte-identical remote content.
 func (m *PathMapper) NormalizeContent(data []byte) []byte {
 	if m == nil {
 		return data
 	}
-	for _, mp := range m.mappings {
-		data = mp.normRe.ReplaceAll(data, mp.normRepl)
+	for i := range m.mappings {
+		data = m.mappings[i].normalize(data)
 	}
 	return data
 }
 
+// normalize rewrites every occurrence of this mapping's local path to its
+// token. The regex captures the trailing path tail (submatch 1) and the
+// boundary character that ends it (submatch 2); only the tail is slash-
+// normalized, so surrounding content is passed through untouched.
+func (mp *pathMapping) normalize(data []byte) []byte {
+	matches := mp.normRe.FindAllSubmatchIndex(data, -1)
+	if matches == nil {
+		return data
+	}
+
+	token := []byte(pathToken(mp.name))
+	out := make([]byte, 0, len(data))
+	last := 0
+	for _, idx := range matches {
+		out = append(out, data[last:idx[0]]...)
+		out = append(out, token...)
+		if idx[2] >= 0 {
+			out = append(out, toSlashBytes(data[idx[2]:idx[3]])...)
+		}
+		if idx[4] >= 0 {
+			out = append(out, data[idx[4]:idx[5]]...)
+		}
+		last = idx[1]
+	}
+	return append(out, data[last:]...)
+}
+
 // ResolveContent replaces portable tokens with this device's local paths.
+//
+// The local path is written with forward slashes even on Windows. Every Win32
+// file API, and every runtime Claude Code shells out to, accepts "C:/Users/bob";
+// substituting the native "C:\Users\bob" instead would emit a raw backslash into
+// JSON string bodies, where "\U" is an illegal escape and would leave the file
+// unparseable. cmd.exe builtins are the one consumer that needs backslashes.
 func (m *PathMapper) ResolveContent(data []byte) []byte {
 	if m == nil {
 		return data
 	}
 	for _, mp := range m.mappings {
-		data = bytes.ReplaceAll(data, []byte(pathToken(mp.name)), []byte(mp.localPath))
+		data = bytes.ReplaceAll(data, []byte(pathToken(mp.name)), []byte(mp.slashLocal))
 	}
 	return data
 }
 
+// portableRootFiles are the top-level files whose content carries absolute
+// paths: settings point at statusline scripts and hook commands, CLAUDE.md at
+// project directories, history.jsonl at every cwd the user has typed in.
+var portableRootFiles = map[string]bool{
+	"history.jsonl":       true,
+	"settings.json":       true,
+	"settings.local.json": true,
+	"CLAUDE.md":           true,
+}
+
+// portableDirs are the directories whose text content is translated.
+//
+// plugins/ is deliberately absent: it is a vendored third-party tree (tens of
+// thousands of files) where rewriting content would be both slow and wrong.
+var portableDirs = []string{
+	"projects/",
+	"agents/",
+	"commands/",
+	"skills/",
+	"rules/",
+	"workflows/",
+	"plans/",
+	"tasks/",
+}
+
+// portableExts are the text formats safe to rewrite. Scripts (.sh, .py, .mjs)
+// are excluded on purpose — their paths are normally repo-relative, and a bad
+// rewrite there breaks execution rather than just a stale reference.
+var portableExts = map[string]bool{
+	".jsonl": true,
+	".json":  true,
+	".md":    true,
+	".txt":   true,
+	".yaml":  true,
+	".yml":   true,
+	".toml":  true,
+}
+
 // IsPortableContentPath reports whether content path translation applies to
-// this relative path: text formats under projects/ plus the prompt history.
-// Conflict copies (path.conflict.<timestamp>) inherit the base path's rule.
+// this relative path: the machine-specific root files plus text formats under
+// the portable directories. Conflict copies (path.conflict.<timestamp>)
+// inherit the base path's rule.
 func IsPortableContentPath(relPath string) bool {
 	if i := strings.Index(relPath, ".conflict."); i >= 0 {
 		relPath = relPath[:i]
 	}
-	if relPath == "history.jsonl" {
+	if portableRootFiles[relPath] {
 		return true
 	}
-	if !strings.HasPrefix(relPath, "projects/") {
+	if !portableExts[path.Ext(relPath)] {
 		return false
 	}
-	switch path.Ext(relPath) {
-	case ".jsonl", ".json", ".md", ".txt":
-		return true
+	for _, dir := range portableDirs {
+		if strings.HasPrefix(relPath, dir) {
+			return true
+		}
 	}
 	return false
 }

@@ -576,3 +576,56 @@ func TestSetMCPSync(t *testing.T) {
 func boolPtr(b bool) *bool {
 	return &b
 }
+
+// Plugin caches hold artifacts compiled for whichever OS installed the plugin,
+// so syncing them wholesale ships a macOS .dylib to a Windows device.
+func TestDefaultExcludes(t *testing.T) {
+	cfg := &Config{}
+
+	excluded := []string{
+		"plugins/foo/node_modules/pkg/index.js",
+		"plugins/foo/.venv/lib/python3.12/site-packages/x.py",
+		"plugins/foo/.git/objects/ab/cdef",
+		"plugins/foo/build/native.node",
+		"plugins/foo/lib/libthing.dylib",
+		"plugins/foo/bin/tool.exe",
+		"projects/.DS_Store",
+		".DS_Store",
+	}
+	for _, p := range excluded {
+		if !cfg.IsExcluded(p) {
+			t.Errorf("IsExcluded(%q) = false, want true", p)
+		}
+		if !cfg.IsDefaultExcluded(p) {
+			t.Errorf("IsDefaultExcluded(%q) = false, want true", p)
+		}
+	}
+
+	kept := []string{
+		"plugins/foo/plugin.json",
+		"plugins/foo/skills/x/SKILL.md",
+		"projects/-Users-a-x/sess.jsonl",
+		"settings.json",
+	}
+	for _, p := range kept {
+		if cfg.IsExcluded(p) {
+			t.Errorf("IsExcluded(%q) = true, want false", p)
+		}
+	}
+}
+
+// A path the user excluded themselves is not "newly excluded by an upgrade",
+// so push must delete it rather than holding it back.
+func TestIsDefaultExcludedIgnoresUserPatterns(t *testing.T) {
+	cfg := &Config{Exclude: []string{"**/.DS_Store", "notes/**"}}
+
+	if cfg.IsDefaultExcluded("projects/.DS_Store") {
+		t.Error("a user-configured exclude must not count as a default exclude")
+	}
+	if cfg.IsDefaultExcluded("notes/todo.md") {
+		t.Error("user-only excludes must not count as default excludes")
+	}
+	if !cfg.IsExcluded("notes/todo.md") {
+		t.Error("user excludes must still exclude")
+	}
+}

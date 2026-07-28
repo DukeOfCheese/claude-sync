@@ -52,6 +52,14 @@ type Syncer struct {
 	onProgress ProgressFunc
 	cfg        *config.Config
 	paths      *PathMapper
+
+	// platformOverride replaces this device's OS family in overlay keys. Tests only.
+	platformOverride string
+
+	// PruneDefaultExcluded authorizes deleting remote objects that only became
+	// excluded because DefaultExcludes grew in an upgrade. Off by default: an
+	// upgrade must not quietly wipe thousands of objects out of the bucket.
+	PruneDefaultExcluded bool
 }
 
 type SyncResult struct {
@@ -60,6 +68,10 @@ type SyncResult struct {
 	Deleted    []string
 	Conflicts  []string
 	Errors     []error
+
+	// SkippedDeletes are remote objects left in place because a built-in
+	// exclude — not a user-configured one — newly started matching them.
+	SkippedDeletes []string
 }
 
 type ProgressEvent struct {
@@ -242,6 +254,21 @@ func (s *Syncer) Push(ctx context.Context) (*SyncResult, error) {
 			}(change)
 		}
 		wg.Wait()
+	}
+
+	// Hold back deletions that a built-in exclude newly started matching. These
+	// files still exist locally and are still in the bucket; only the exclude
+	// list changed, so removing them is a prune the user has to ask for.
+	if !s.PruneDefaultExcluded {
+		var keep []FileChange
+		for _, change := range deletes {
+			if s.cfg.IsDefaultExcluded(change.Path) {
+				result.SkippedDeletes = append(result.SkippedDeletes, change.Path)
+				continue
+			}
+			keep = append(keep, change)
+		}
+		deletes = keep
 	}
 
 	// Process deletes (use batch delete if available, otherwise concurrent)
@@ -453,6 +480,12 @@ func (s *Syncer) uploadFile(ctx context.Context, relativePath string) error {
 		return fmt.Errorf("failed to upload: %w", err)
 	}
 
+	// Additionally publish this OS's copy of the machine-specific settings keys.
+	// The shared object above stays complete, so older clients are unaffected.
+	if err := s.uploadPlatformOverlay(ctx, relativePath, data); err != nil {
+		return err
+	}
+
 	// Update state
 	info, _ := os.Stat(fullPath)
 	hash, _ := HashFile(fullPath)
@@ -471,24 +504,15 @@ func (s *Syncer) downloadFile(ctx context.Context, relativePath, remoteKey strin
 		return fmt.Errorf("failed to download: %w", err)
 	}
 
-	// Decrypt
-	data, err := s.encryptor.Decrypt(encrypted)
+	// Decrypt, decompress, and resolve portable path tokens
+	data, err := s.decryptContent(relativePath, encrypted)
 	if err != nil {
-		return fmt.Errorf("failed to decrypt: %w", err)
+		return fmt.Errorf("failed to read %s: %w", remoteKey, err)
 	}
 
-	// Decompress if gzipped (backward-compatible with uncompressed data)
-	if isGzipped(data) {
-		data, err = gzipDecompress(data)
-		if err != nil {
-			return fmt.Errorf("failed to decompress: %w", err)
-		}
-	}
-
-	// Replace portable tokens with this device's paths in session content
-	if IsPortableContentPath(relativePath) {
-		data = s.paths.ResolveContent(data)
-	}
+	// Prefer this OS's settings for the machine-specific keys, so a statusLine
+	// configured on another platform cannot overwrite the one that works here.
+	data = s.applyPlatformOverlay(ctx, relativePath, data)
 
 	// Guard against path traversal from crafted remote keys
 	fullPath := filepath.Join(s.claudeDir, relativePath)
@@ -613,6 +637,118 @@ func (s *Syncer) downloadManifest(ctx context.Context) (*FileManifest, error) {
 	return &manifest, nil
 }
 
+// platformKeys returns the settings.json keys treated as per-OS on this device.
+func (s *Syncer) platformKeys() []string {
+	if len(s.cfg.PlatformKeys) > 0 {
+		return s.cfg.PlatformKeys
+	}
+	return DefaultPlatformKeys
+}
+
+// platformSplit reports whether relativePath should be given per-OS treatment.
+func (s *Syncer) platformSplit(relativePath string) bool {
+	return s.cfg.IsPlatformSyncEnabled() && IsPlatformSplitPath(relativePath)
+}
+
+// uploadPlatformOverlay writes this OS's copy of the machine-specific settings
+// keys. data must already be path-normalized, so the overlay carries the same
+// portable tokens as the shared object. A file with none of the keys uploads
+// nothing rather than an empty object.
+func (s *Syncer) uploadPlatformOverlay(ctx context.Context, relativePath string, data []byte) error {
+	if !s.platformSplit(relativePath) {
+		return nil
+	}
+
+	overlay, err := ExtractPlatformKeys(data, s.platformKeys())
+	if err != nil {
+		return fmt.Errorf("failed to extract platform settings: %w", err)
+	}
+	return s.putPlatformOverlay(ctx, relativePath, overlay)
+}
+
+// putPlatformOverlay compresses, encrypts, and stores an overlay document.
+// A nil overlay uploads nothing rather than an empty object.
+func (s *Syncer) putPlatformOverlay(ctx context.Context, relativePath string, overlay []byte) error {
+	if overlay == nil {
+		return nil
+	}
+
+	compressed, err := gzipCompress(overlay)
+	if err != nil {
+		return fmt.Errorf("failed to compress platform settings: %w", err)
+	}
+	encrypted, err := s.encryptor.Encrypt(compressed)
+	if err != nil {
+		return fmt.Errorf("failed to encrypt platform settings: %w", err)
+	}
+
+	key := PlatformRemoteKey(s.platformKeyName(), relativePath)
+	if err := s.storage.Upload(ctx, key, encrypted); err != nil {
+		return fmt.Errorf("failed to upload platform settings: %w", err)
+	}
+	return nil
+}
+
+// applyPlatformOverlay folds this OS's overlay into a freshly downloaded
+// settings document. A missing overlay is normal — it just means no device
+// running this OS has pushed yet — so the local values are kept instead.
+func (s *Syncer) applyPlatformOverlay(ctx context.Context, relativePath string, shared []byte) []byte {
+	if !s.platformSplit(relativePath) {
+		return shared
+	}
+
+	var overlay []byte
+	key := PlatformRemoteKey(s.platformKeyName(), relativePath)
+	if encrypted, err := s.storage.Download(ctx, key); err == nil {
+		if decoded, err := s.decryptContent(relativePath, encrypted); err == nil {
+			overlay = decoded
+		} else {
+			s.log("Warning: could not read %s: %v", key, err)
+		}
+	}
+
+	local, _ := os.ReadFile(filepath.Join(s.claudeDir, relativePath))
+
+	keys := s.platformKeys()
+	merged, err := MergePlatformSettings(shared, overlay, local, keys)
+	if err != nil {
+		// Never fail a pull over this; the shared document is still a complete
+		// settings file, which is exactly the pre-overlay behavior.
+		s.log("Warning: could not merge platform settings for %s: %v", relativePath, err)
+		return shared
+	}
+
+	// If the merge fell back to values only this device has, publish them now.
+	// Push alone would never get to: the pull just wrote those same values to
+	// disk and recorded their hash, so the next push sees no change and this
+	// OS's settings would stay invisible to every other device running it.
+	if resolved, err := ExtractPlatformKeys(merged, keys); err == nil && !bytes.Equal(resolved, overlay) {
+		if err := s.putPlatformOverlay(ctx, relativePath, resolved); err != nil {
+			s.log("Warning: could not publish platform settings for %s: %v", relativePath, err)
+		}
+	}
+
+	return merged
+}
+
+// decryptContent reverses the upload pipeline: decrypt, decompress if gzipped,
+// then resolve portable path tokens back to this device's paths.
+func (s *Syncer) decryptContent(relativePath string, encrypted []byte) ([]byte, error) {
+	data, err := s.encryptor.Decrypt(encrypted)
+	if err != nil {
+		return nil, err
+	}
+	if isGzipped(data) {
+		if data, err = gzipDecompress(data); err != nil {
+			return nil, err
+		}
+	}
+	if IsPortableContentPath(relativePath) {
+		data = s.paths.ResolveContent(data)
+	}
+	return data, nil
+}
+
 func (s *Syncer) remoteKey(relativePath string) string {
 	// Normalize machine-specific path segments, add .age extension
 	return s.paths.NormalizeRelPath(relativePath) + ".age"
@@ -646,6 +782,10 @@ func (s *Syncer) buildRemoteMap(remoteObjects []storage.ObjectInfo) (remoteFiles
 		}
 		// Skip metadata files (manifest, etc.)
 		if strings.HasPrefix(localPath, "_metadata/") {
+			continue
+		}
+		// Skip per-OS settings overlays (folded in by downloadFile)
+		if IsPlatformKey(localPath) {
 			continue
 		}
 		// Skip excluded paths
@@ -882,8 +1022,7 @@ func (s *Syncer) PushMCP(ctx context.Context) (*MCPPushResult, error) {
 		return result, nil
 	}
 
-	homeDir, _ := os.UserHomeDir()
-	normalized, err := NormalizeMCPServers(servers, homeDir)
+	normalized, err := NormalizeMCPServers(servers, s.paths)
 	if err != nil {
 		return nil, fmt.Errorf("failed to normalize MCP paths: %w", err)
 	}
@@ -985,8 +1124,7 @@ func (s *Syncer) PullMCP(ctx context.Context) (*MCPPullResult, error) {
 	}
 
 	// Normalize local for comparison
-	homeDir, _ := os.UserHomeDir()
-	localNormalized, err := NormalizeMCPServers(localServers, homeDir)
+	localNormalized, err := NormalizeMCPServers(localServers, s.paths)
 	if err != nil {
 		return nil, fmt.Errorf("failed to normalize local MCP paths: %w", err)
 	}
@@ -1004,7 +1142,7 @@ func (s *Syncer) PullMCP(ctx context.Context) (*MCPPullResult, error) {
 	mergeResult := MergeMCPServers(localNormalized, remoteServers, baseline)
 
 	// Resolve paths in merged result
-	resolved, err := ResolveMCPServers(mergeResult.Merged, homeDir)
+	resolved, err := ResolveMCPServers(mergeResult.Merged, s.paths)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve MCP paths: %w", err)
 	}
@@ -1065,8 +1203,7 @@ func (s *Syncer) MCPStatus(ctx context.Context) (*MCPStatusResult, error) {
 		return result, nil
 	}
 
-	homeDir, _ := os.UserHomeDir()
-	normalized, err := NormalizeMCPServers(servers, homeDir)
+	normalized, err := NormalizeMCPServers(servers, s.paths)
 	if err != nil {
 		return nil, err
 	}

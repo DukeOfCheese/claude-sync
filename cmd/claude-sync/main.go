@@ -1012,6 +1012,7 @@ func runWebDAVWizard(webdavURL, username, password, pathPrefix string) (*storage
 
 func pushCmd() *cobra.Command {
 	var includeMCP bool
+	var prune bool
 
 	cmd := &cobra.Command{
 		Use:   "push",
@@ -1027,6 +1028,7 @@ func pushCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			syncer.PruneDefaultExcluded = prune
 
 			if !quiet {
 				syncer.SetProgressFunc(func(event sync.ProgressEvent) {
@@ -1100,6 +1102,17 @@ func pushCmd() *cobra.Command {
 						}
 					}
 				}
+
+				// These objects are still in the bucket and still on disk; only
+				// the built-in exclude list changed. Deleting thousands of remote
+				// objects as a side effect of an upgrade is not something to do
+				// without being asked.
+				if n := len(result.SkippedDeletes); n > 0 {
+					fmt.Printf("\n%s%d remote file(s)%s are now covered by built-in excludes "+
+						"(plugin binaries, node_modules, .git).\n", colorYellow, n, colorReset)
+					fmt.Printf("  They were left in place. Run %sclaude-sync push --prune%s to remove them.\n",
+						colorGreen, colorReset)
+				}
 			}
 
 			// MCP sync if enabled
@@ -1114,6 +1127,7 @@ func pushCmd() *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&includeMCP, "include-mcp", false, "Also sync MCP server configs from ~/.claude.json")
+	cmd.Flags().BoolVar(&prune, "prune", false, "Also delete remote files that built-in excludes now cover (plugin binaries, node_modules, .git)")
 	return cmd
 }
 
