@@ -240,6 +240,37 @@ Synced verbatim, those would be **different projects** and `claude --resume` on 
 
 **Upgrading from an older version?** Run `claude-sync migrate` once on each device to convert existing remote data to portable keys. Paths the current device doesn't own are left for the other device's migrate run.
 
+## Syncing Across Operating Systems
+
+A Mac, a Linux box and a Windows machine can share one bucket. Two things make that work.
+
+**Paths are stored OS-neutrally.** Windows paths are recognised in every form they appear — `C:\Users\bob`, `c:\users\bob`, and the `C:\\Users\\bob` a Windows path becomes once escaped inside JSON — and are stored as the same `${HOME}` token a Mac would write. On the way back, tokens always resolve with forward slashes (`C:/Users/bob`), which every Windows API, Node, Python and Go accept. The one thing that does not take forward slashes is a `cmd.exe` builtin.
+
+**Machine-specific settings stay per-OS.** Some `settings.json` keys name things that only exist on one platform — a `statusLine` command pointing at a script outside `~/.claude`, an `env` var holding a POSIX path. Syncing those verbatim means the last device to push wins, and your macOS statusline lands on Windows pointing at a script that isn't there.
+
+So those keys get an extra per-OS copy, and a pull prefers the one for the OS it is running on:
+
+```
+settings.json.age                    # shared: model, permissions, enabledPlugins, …
+_external/platform/darwin/settings.json.age   # your Macs' statusLine, env, …
+_external/platform/windows/settings.json.age  # your Windows box's statusLine, env, …
+```
+
+Two Macs still converge with each other. A Mac and a Windows box no longer overwrite one another. The default per-OS keys are `statusLine`, `env`, `apiKeyHelper` and `awsAuthRefresh`. `hooks` is **not** per-OS by default, since hook commands are usually portable. Override in `~/.claude-sync/config.yaml`:
+
+```yaml
+platform_keys: [statusLine, env, hooks]   # add hooks if yours are OS-specific
+platform_sync: false                      # or turn the whole thing off
+```
+
+The shared object stays a complete `settings.json`, so an older claude-sync on another device keeps working unchanged.
+
+> **Upgrade every device before pushing.** From this version, `settings.json`, `CLAUDE.md`, and the text files under `agents/`, `commands/`, `skills/`, `rules/`, `workflows/`, `plans/` and `tasks/` are stored with `${HOME}` tokens instead of raw absolute paths. Earlier versions only translated `projects/` and `history.jsonl`, so an older client pulling this content writes the literal string `${HOME}` into those files rather than a real path. The per-OS overlay itself is backward compatible — this tokenization change is not.
+
+**What still won't port.** This keeps the wrong config off a machine; it cannot create the right one. If your statusline script lives outside `~/.claude` (say `~/tools/line.mjs`), it is not synced at all — install it on each device and configure that device's statusline once. The same goes for hook commands written in POSIX shell syntax, which will not run under `cmd.exe`.
+
+**Plugin binaries are excluded by default.** `plugins/` caches third-party checkouts that often contain artifacts compiled for whichever OS installed them, so `node_modules/`, `.venv/`, `.git/` and native library files under `plugins/` are never synced. If an earlier version already uploaded them, `push` reports how many are affected and leaves them in place; run `claude-sync push --prune` to delete them from the bucket.
+
 ## Commands
 
 ```bash

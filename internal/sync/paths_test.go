@@ -2,8 +2,11 @@ package sync
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -154,6 +157,86 @@ func TestPathMapperValidation(t *testing.T) {
 	}
 }
 
+// A Windows transcript stores its cwd as C:\\Users\\bob inside the JSON. The
+// old QuoteMeta regex only matched single backslashes, so Windows content
+// pushed untokenized and arrived on a Mac pointing at a path that cannot exist.
+func TestNormalizeContentWindowsToUnix(t *testing.T) {
+	bob := mustMapper(t, `C:\Users\bob`, nil)
+	in := []byte(`{"cwd":"C:\\Users\\bob\\code\\app","note":"x"}`)
+
+	norm := bob.NormalizeContent(in)
+	want := `{"cwd":"${HOME}/code/app","note":"x"}`
+	if string(norm) != want {
+		t.Fatalf("NormalizeContent =\n %s\nwant\n %s", norm, want)
+	}
+
+	sjs := mustMapper(t, "/Users/sjs", nil)
+	resolved := sjs.ResolveContent(norm)
+	if got, want := string(resolved), `{"cwd":"/Users/sjs/code/app","note":"x"}`; got != want {
+		t.Fatalf("ResolveContent =\n %s\nwant\n %s", got, want)
+	}
+	if !json.Valid(resolved) {
+		t.Errorf("resolved content is not valid JSON: %s", resolved)
+	}
+}
+
+// Resolving onto Windows must emit forward slashes. Substituting the native
+// C:\Users\bob would put a raw backslash into a JSON string, where \U is an
+// illegal escape, and the pulled file would no longer parse.
+func TestResolveContentOnWindowsEmitsForwardSlashes(t *testing.T) {
+	in := []byte(`{"cwd":"${HOME}/code/app"}`)
+	resolved := mustMapper(t, `C:\Users\bob`, nil).ResolveContent(in)
+
+	if strings.Contains(string(resolved), `\`) {
+		t.Errorf("resolved content contains a backslash: %s", resolved)
+	}
+	if got, want := string(resolved), `{"cwd":"C:/Users/bob/code/app"}`; got != want {
+		t.Fatalf("ResolveContent = %s, want %s", got, want)
+	}
+	if !json.Valid(resolved) {
+		t.Errorf("resolved content is not valid JSON: %s", resolved)
+	}
+}
+
+// A Windows home and a Unix home must encode to the same remote key, or the
+// two devices would each write their own copy of every session.
+func TestEncodeClaudePathCrossOSParity(t *testing.T) {
+	win := mustMapper(t, `C:\Users\bob`, nil)
+	mac := mustMapper(t, "/Users/sjs", nil)
+
+	winKey := win.NormalizeRelPath("projects/" + EncodeClaudePath(`C:\Users\bob\code\app`) + "/sess.jsonl")
+	macKey := mac.NormalizeRelPath("projects/" + EncodeClaudePath("/Users/sjs/code/app") + "/sess.jsonl")
+
+	want := "projects/${HOME}-code-app/sess.jsonl"
+	if winKey != want {
+		t.Errorf("windows key = %q, want %q", winKey, want)
+	}
+	if macKey != want {
+		t.Errorf("mac key = %q, want %q", macKey, want)
+	}
+}
+
+// The tail-matching regex must not weaken the username boundary guard.
+func TestNormalizeContentUsernamePrefixTrapWithTail(t *testing.T) {
+	merv := mustMapper(t, "/Users/merv", nil)
+
+	in := []byte(`{"a":"/Users/mervynlally/code/app","b":"/Users/merv/code/app"}`)
+	got := string(merv.NormalizeContent(in))
+	want := `{"a":"/Users/mervynlally/code/app","b":"${HOME}/code/app"}`
+	if got != want {
+		t.Fatalf("NormalizeContent =\n %s\nwant\n %s", got, want)
+	}
+}
+
+// NTFS is case-insensitive, so the same home shows up in both spellings.
+func TestNormalizeContentWindowsCaseInsensitive(t *testing.T) {
+	bob := mustMapper(t, `C:\Users\Bob`, nil)
+	got := string(bob.NormalizeContent([]byte(`{"cwd":"c:\\users\\bob\\app"}`)))
+	if got != `{"cwd":"${HOME}/app"}` {
+		t.Fatalf("case-insensitive match failed: %s", got)
+	}
+}
+
 func TestIsPortableContentPath(t *testing.T) {
 	cases := map[string]bool{
 		"history.jsonl":                                           true,
@@ -161,8 +244,23 @@ func TestIsPortableContentPath(t *testing.T) {
 		"projects/-Users-a-x/memory/notes.md":                     true,
 		"projects/-Users-a-x/sess.jsonl.conflict.20260610-120000": true,
 		"projects/-Users-a-x/img.png":                             false,
-		"settings.json":                                           false,
-		"agents/foo.md":                                           false,
+
+		// Machine-specific config carries absolute paths too — a statusLine
+		// command, a hook, a CLAUDE.md reference to a project directory.
+		"settings.json":       true,
+		"settings.local.json": true,
+		"CLAUDE.md":           true,
+		"agents/foo.md":       true,
+		"skills/x/SKILL.md":   true,
+		"commands/deploy.md":  true,
+		"workflows/ci.yaml":   true,
+
+		// plugins/ is a vendored third-party tree: never rewritten.
+		"plugins/pkg/config.json": false,
+		// Scripts are left alone; their paths are normally repo-relative.
+		"skills/x/run.sh": false,
+		// Unknown extensions stay opaque even under a portable directory.
+		"agents/logo.png": false,
 	}
 	for in, want := range cases {
 		if got := IsPortableContentPath(in); got != want {
@@ -227,9 +325,13 @@ func TestCrossDeviceSessionSync(t *testing.T) {
 		t.Errorf("content = %s, want %s", data, want)
 	}
 
-	info, _ := os.Stat(localPath)
-	if info.Mode().Perm() != 0600 {
-		t.Errorf("downloaded file mode = %v, want 0600", info.Mode().Perm())
+	// Permission bits only mean something on POSIX; the rest of this test is
+	// about path translation and does run on Windows.
+	if runtime.GOOS != "windows" {
+		info, _ := os.Stat(localPath)
+		if info.Mode().Perm() != 0600 {
+			t.Errorf("downloaded file mode = %v, want 0600", info.Mode().Perm())
+		}
 	}
 }
 

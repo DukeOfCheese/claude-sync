@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -456,6 +457,12 @@ func TestSaveCreatesDirectory(t *testing.T) {
 }
 
 func TestSaveFilePermissions(t *testing.T) {
+	// Windows has no POSIX permission bits: os.Chmod only toggles the read-only
+	// flag there, so Stat always reports 0666/0777 no matter what was requested.
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions are not enforced on Windows")
+	}
+
 	tmpDir := t.TempDir()
 	path := filepath.Join(tmpDir, "settings.json")
 

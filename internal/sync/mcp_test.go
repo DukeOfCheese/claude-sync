@@ -151,23 +151,57 @@ func TestWriteMCPServers_CreatesNewFile(t *testing.T) {
 	}
 }
 
-func TestNormalizeMCPPaths(t *testing.T) {
-	input := []byte(`{"command":"/Users/alice/.nvm/versions/node/v20/bin/node","args":["/Users/alice/projects/server.js"],"env":{"HOME":"/Users/alice"}}`)
-	result := NormalizeMCPPaths(input, "/Users/alice")
-	expected := `{"command":"${HOME}/.nvm/versions/node/v20/bin/node","args":["${HOME}/projects/server.js"],"env":{"HOME":"${HOME}"}}`
+func TestNormalizeMCPServersTokenizesPaths(t *testing.T) {
+	original := MCPServers{
+		"server": json.RawMessage(`{"command":"/Users/alice/.nvm/versions/node/v20/bin/node","args":["/Users/alice/projects/server.js"]}`),
+	}
 
-	if string(result) != expected {
-		t.Fatalf("normalization failed.\nGot:    %s\nExpect: %s", result, expected)
+	normalized, err := NormalizeMCPServers(original, mustMapper(t, "/Users/alice", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := string(normalized["server"])
+	want := `{"command":"${HOME}/.nvm/versions/node/v20/bin/node","args":["${HOME}/projects/server.js"]}`
+	if got != want {
+		t.Fatalf("normalization failed.\nGot:    %s\nExpect: %s", got, want)
 	}
 }
 
-func TestResolveMCPPaths(t *testing.T) {
-	input := []byte(`{"command":"${HOME}/.nvm/versions/node/v20/bin/node","args":["${HOME}/projects/server.js"]}`)
-	result := ResolveMCPPaths(input, "/Users/bob")
-	expected := `{"command":"/Users/bob/.nvm/versions/node/v20/bin/node","args":["/Users/bob/projects/server.js"]}`
+func TestResolveMCPServersRestoresLocalPaths(t *testing.T) {
+	normalized := MCPServers{
+		"server": json.RawMessage(`{"command":"${HOME}/.nvm/versions/node/v20/bin/node"}`),
+	}
 
-	if string(result) != expected {
-		t.Fatalf("resolution failed.\nGot:    %s\nExpect: %s", result, expected)
+	resolved, err := ResolveMCPServers(normalized, mustMapper(t, "/Users/bob", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := string(resolved["server"])
+	want := `{"command":"/Users/bob/.nvm/versions/node/v20/bin/node"}`
+	if got != want {
+		t.Fatalf("resolution failed.\nGot:    %s\nExpect: %s", got, want)
+	}
+}
+
+// A Windows MCP config carries its paths as C:\\Users\\bob inside the JSON.
+// The old bytes.ReplaceAll normalizer never matched those doubled backslashes,
+// so Windows configs pushed untokenized and arrived unusable on any other host.
+func TestNormalizeMCPServersHandlesWindowsPaths(t *testing.T) {
+	original := MCPServers{
+		"server": json.RawMessage(`{"command":"C:\\Users\\bob\\tools\\node.exe"}`),
+	}
+
+	normalized, err := NormalizeMCPServers(original, mustMapper(t, `C:\Users\bob`, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := string(normalized["server"])
+	want := `{"command":"${HOME}/tools/node.exe"}`
+	if got != want {
+		t.Fatalf("windows normalization failed.\nGot:    %s\nExpect: %s", got, want)
 	}
 }
 
@@ -175,13 +209,14 @@ func TestNormalizeResolveRoundTrip(t *testing.T) {
 	original := MCPServers{
 		"server": json.RawMessage(`{"command":"/Users/alice/bin/node","args":["/Users/alice/app/server.js"]}`),
 	}
+	alice := mustMapper(t, "/Users/alice", nil)
 
-	normalized, err := NormalizeMCPServers(original, "/Users/alice")
+	normalized, err := NormalizeMCPServers(original, alice)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	resolved, err := ResolveMCPServers(normalized, "/Users/alice")
+	resolved, err := ResolveMCPServers(normalized, alice)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,11 +229,15 @@ func TestNormalizeResolveRoundTrip(t *testing.T) {
 	}
 }
 
-func TestNormalizeMCPPaths_EmptyHomeDir(t *testing.T) {
-	input := []byte(`{"command":"/usr/bin/node"}`)
-	result := NormalizeMCPPaths(input, "")
-	if string(result) != string(input) {
-		t.Fatal("empty homeDir should return input unchanged")
+func TestNormalizeMCPServersEmptyHomeDir(t *testing.T) {
+	input := MCPServers{"server": json.RawMessage(`{"command":"/usr/bin/node"}`)}
+
+	result, err := NormalizeMCPServers(input, mustMapper(t, "", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(result["server"]) != string(input["server"]) {
+		t.Fatalf("empty homeDir should leave content unchanged, got %s", result["server"])
 	}
 }
 

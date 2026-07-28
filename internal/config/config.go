@@ -59,6 +59,18 @@ type Config struct {
 	// compatibility with existing configs.
 	MCPSync *bool `yaml:"mcp_sync,omitempty"`
 
+	// PlatformSync controls the per-OS settings overlay, which keeps keys like
+	// statusLine from being overwritten by a device running a different OS.
+	// Pointer type matches MCPSync, but the default differs: nil means enabled.
+	// The overlay is additive — the shared object stays a complete file — so
+	// enabling it for existing configs breaks no older client.
+	PlatformSync *bool `yaml:"platform_sync,omitempty"`
+
+	// PlatformKeys overrides which settings.json keys are treated as per-OS.
+	// Empty means the built-in default set. Add "hooks" here if your hook
+	// commands are OS-specific.
+	PlatformKeys []string `yaml:"platform_keys,omitempty"`
+
 	// PathMap maps local directory prefixes to shared token names so project
 	// sessions stay resumable across devices with different layouts.
 	// The home directory is always mapped (token HOME); add entries here when
@@ -106,6 +118,28 @@ var SessionSyncPaths = []string{
 	"history.jsonl",
 	"tasks",
 	"plans",
+}
+
+// DefaultExcludes are always applied, on top of any user Exclude patterns.
+//
+// plugins/ is a cache of third-party marketplace checkouts. It routinely holds
+// compiled artifacts built for whichever OS installed the plugin, so syncing it
+// wholesale ships a macOS .dylib to a Windows device. Vendored dependency trees
+// and plugin .git directories are excluded for the same reason plus sheer size —
+// they are reproducible from the marketplace, so there is nothing to preserve.
+var DefaultExcludes = []string{
+	"plugins/**/node_modules/**",
+	"plugins/**/.venv/**",
+	"plugins/**/venv/**",
+	"plugins/**/.git/**",
+	"plugins/**/*.node",
+	"plugins/**/*.dll",
+	"plugins/**/*.dylib",
+	"plugins/**/*.so",
+	"plugins/**/*.exe",
+	"plugins/**/*.a",
+	"plugins/**/*.pyd",
+	"**/.DS_Store",
 }
 
 // ScopedSyncPaths returns the sync path set for the given scope. "sessions"
@@ -317,6 +351,18 @@ func (c *Config) SetMCPSync(enabled bool) {
 	c.MCPSync = &enabled
 }
 
+// IsPlatformSyncEnabled reports whether the per-OS settings overlay is active.
+// Unlike MCP sync, nil means enabled: the overlay only adds objects and leaves
+// the shared file complete, so existing configs can adopt it without opting in.
+func (c *Config) IsPlatformSyncEnabled() bool {
+	return c.PlatformSync == nil || *c.PlatformSync
+}
+
+// SetPlatformSync sets the per-OS overlay state explicitly.
+func (c *Config) SetPlatformSync(enabled bool) {
+	c.PlatformSync = &enabled
+}
+
 // IsExcluded returns true if the given relative path matches any exclude pattern.
 // Patterns support:
 //   - Full doublestar glob syntax including ** for recursive matching
@@ -327,7 +373,22 @@ func (c *Config) IsExcluded(relPath string) bool {
 	// Normalize path separators for consistent matching
 	relPath = filepath.ToSlash(relPath)
 
-	for _, pattern := range c.Exclude {
+	if matchesAny(DefaultExcludes, relPath) {
+		return true
+	}
+	return matchesAny(c.Exclude, relPath)
+}
+
+// IsDefaultExcluded reports whether a path is excluded only by the built-in
+// defaults rather than by anything the user configured. Push uses this to warn
+// before deleting remote objects that an upgrade newly excluded.
+func (c *Config) IsDefaultExcluded(relPath string) bool {
+	relPath = filepath.ToSlash(relPath)
+	return matchesAny(DefaultExcludes, relPath) && !matchesAny(c.Exclude, relPath)
+}
+
+func matchesAny(patterns []string, relPath string) bool {
+	for _, pattern := range patterns {
 		// Normalize pattern separators
 		pattern = filepath.ToSlash(pattern)
 
