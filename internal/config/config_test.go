@@ -10,6 +10,15 @@ import (
 	"github.com/tawanorg/claude-sync/internal/storage"
 )
 
+// setHomeDir points os.UserHomeDir at dir. Setting HOME alone is not enough:
+// on Windows the Go runtime reads USERPROFILE instead, so a HOME-only test
+// silently resolves to the real user profile.
+func setHomeDir(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+}
+
 func TestScopedSyncPaths(t *testing.T) {
 	t.Run("sessions scope is limited to portable session data", func(t *testing.T) {
 		got := ScopedSyncPaths("sessions")
@@ -92,7 +101,7 @@ func TestClaudeDir(t *testing.T) {
 func TestSaveAndLoad(t *testing.T) {
 	// Create a temporary directory to use as home
 	tmpDir := t.TempDir()
-	t.Setenv("HOME", tmpDir)
+	setHomeDir(t, tmpDir)
 
 	// Create config directory
 	configDir := filepath.Join(tmpDir, ConfigDir)
@@ -160,7 +169,7 @@ encryption_key_path: ~/.claude-sync/age-key.txt
 
 func TestLoadNotFound(t *testing.T) {
 	tmpDir := t.TempDir()
-	t.Setenv("HOME", tmpDir)
+	setHomeDir(t, tmpDir)
 
 	_, err := Load()
 	if err == nil {
@@ -174,7 +183,7 @@ func TestLoadNotFound(t *testing.T) {
 
 func TestExists(t *testing.T) {
 	tmpDir := t.TempDir()
-	t.Setenv("HOME", tmpDir)
+	setHomeDir(t, tmpDir)
 
 	// Should not exist initially
 	if Exists() {

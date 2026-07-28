@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -627,6 +628,12 @@ func TestPullEmptyRemoteIsNoop(t *testing.T) {
 // create the parent directory — os.MkdirAll does not modify the mode of
 // pre-existing directories, and env.claudeDir was created at 0755 by setup.
 func TestPullSetsRestrictivePermissions(t *testing.T) {
+	// Windows has no POSIX permission bits: os.Chmod only toggles the read-only
+	// flag there, so Stat always reports 0666/0777 no matter what was requested.
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions are not enforced on Windows")
+	}
+
 	env := setupTestEnv(t)
 	ctx := context.Background()
 

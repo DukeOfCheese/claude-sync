@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/tawanorg/claude-sync/internal/config"
@@ -13,6 +14,12 @@ import (
 // contain API keys, prompts, and personal context, so backups must not be
 // world-readable either.
 func TestCreateBackupSetsRestrictivePermissions(t *testing.T) {
+	// Windows has no POSIX permission bits: os.Chmod only toggles the read-only
+	// flag there, so Stat always reports 0666/0777 no matter what was requested.
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions are not enforced on Windows")
+	}
+
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 

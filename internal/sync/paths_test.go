@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -324,9 +325,13 @@ func TestCrossDeviceSessionSync(t *testing.T) {
 		t.Errorf("content = %s, want %s", data, want)
 	}
 
-	info, _ := os.Stat(localPath)
-	if info.Mode().Perm() != 0600 {
-		t.Errorf("downloaded file mode = %v, want 0600", info.Mode().Perm())
+	// Permission bits only mean something on POSIX; the rest of this test is
+	// about path translation and does run on Windows.
+	if runtime.GOOS != "windows" {
+		info, _ := os.Stat(localPath)
+		if info.Mode().Perm() != 0600 {
+			t.Errorf("downloaded file mode = %v, want 0600", info.Mode().Perm())
+		}
 	}
 }
 
